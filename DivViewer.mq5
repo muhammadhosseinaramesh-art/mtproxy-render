@@ -13,8 +13,13 @@
 //|   - William Blau EMAs computed manually from price (MT5 iMA      |
 //|     returns EMPTY_VALUE until `period` bars exist)               |
 //|   - Tolerant data loading + one-time Journal diagnostics         |
-//|   - i_autoPreset (YES default): recommended standard periods     |
-//|     are applied automatically per base indicator type            |
+//|   - i_presetMode: Off=own values, Auto=standard, or user-chosen    |
+//|     Short/Medium/Long timeframe presets per base indicator type    |
+//|   - Divergence types selectable: RD (regular/reversal),          |
+//|     ED (exaggerated, ~equal price extreme), HD (hidden/          |
+//|     continuation). Each has bullish + bearish variants.          |
+//|   - William Blau default periods fixed (was 8000): Blau's        |
+//|     published defaults r=20, s=5, u=3                            |
 //+------------------------------------------------------------------+
 #property copyright "Scriptong"
 #property link      "http://advancetools.net"
@@ -48,21 +53,26 @@ enum ENUM_CUSTOM_PARAM_CNT
    PARAM_CNT_15, PARAM_CNT_16, PARAM_CNT_17, PARAM_CNT_18, PARAM_CNT_19, PARAM_CNT_20
 };
 
+//--- Preset modes for base indicator periods
+enum ENUM_PRESET_MODE { PRESET_OFF, PRESET_AUTO, PRESET_SHORT, PRESET_MEDIUM, PRESET_LONG };
+
 //--- Inputs (identical to MQL4 version)
 input ENUM_INDICATOR_TYPE       i_indicatorType       = WILLIAM_BLAU;
-input ENUM_YESNO                i_autoPreset          = YES;   // Auto recommended periods per type (NO = use my own period values)
+input ENUM_PRESET_MODE          i_presetMode          = PRESET_AUTO; // Off=my values | Auto=standard | Short/Medium/Long=timeframe presets
 input int                       i_divergenceDepth     = 20;
 
 input string                    i_string1             = "The base indicator parameters";
-input int                       i_barsPeriod1         = 8000;
-input int                       i_barsPeriod2         = 2;
-input int                       i_barsPeriod3         = 1;
+input int                       i_barsPeriod1         = 20;
+input int                       i_barsPeriod2         = 5;
+input int                       i_barsPeriod3         = 3;
 input ENUM_APPLIED_PRICE        i_indAppliedPrice     = PRICE_CLOSE;
 input ENUM_MA_METHOD            i_indMAMethod         = MODE_EMA;
 
 input string                    i_string2             = "Price extremum parameters";
 input int                       i_findExtInterval     = 10;
 input ENUM_MARKET_APPLIED_PRICE i_marketAppliedPrice  = MARKET_APPLIED_PRICE_CLOSE;
+input double                    i_priceEqualPct       = 0.5;  // % tolerance for 'roughly equal' price extremes (ED)
+input double                    i_indEqualEps         = 0.5;  // tolerance for 'roughly equal' indicator extremes
 
 input string                    i_string3             = "Custom indicator";
 input string                    i_customName          = "Sentiment_Line";
@@ -97,25 +107,20 @@ input string                    i_string5             = "Parameters of displayin
 input ENUM_YESNO                i_isAlert             = YES;
 input ENUM_YESNO                i_isPush              = YES;
 
-input string                    i_string4_1           = "Divergence class A";
-input ENUM_YESNO                i_showClassA          = YES;
-input color                     i_bullsDivAColor      = clrBlue;
-input color                     i_bearsDivAColor      = clrRed;
+input string                    i_string4_1           = "Regular divergence (RD) - reversal";
+input ENUM_YESNO                i_showRD              = YES;
+input color                     i_bullsDivAColor      = clrBlue;    // RD bullish
+input color                     i_bearsDivAColor      = clrRed;     // RD bearish
 
-input string                    i_string4_2           = "Divergence class B";
-input ENUM_YESNO                i_showClassB          = NO;
-input color                     i_bullsDivBColor      = clrDodgerBlue;
-input color                     i_bearsDivBColor      = clrMaroon;
+input string                    i_string4_2           = "Exaggerated divergence (ED)";
+input ENUM_YESNO                i_showED              = YES;
+input color                     i_bullsDivBColor      = clrDodgerBlue; // ED bullish
+input color                     i_bearsDivBColor      = clrMaroon;  // ED bearish
 
-input string                    i_string4_3           = "Divergence class C";
-input ENUM_YESNO                i_showClassC          = NO;
-input color                     i_bullsDivCColor      = clrDeepSkyBlue;
-input color                     i_bearsDivCColor      = clrPurple;
-
-input string                    i_string4_4           = "Hidden divergence";
-input ENUM_YESNO                i_showHidden          = NO;
-input color                     i_bullsDivHColor      = clrYellowGreen;
-input color                     i_bearsDivHColor      = clrIndigo;
+input string                    i_string4_4           = "Hidden divergence (HD) - continuation";
+input ENUM_YESNO                i_showHD              = YES;
+input color                     i_bullsDivHColor      = clrYellowGreen; // HD bullish
+input color                     i_bearsDivHColor      = clrIndigo;     // HD bearish
 
 input int                       i_indBarsCount        = 10000;
 
@@ -149,26 +154,74 @@ double g_ema1[];
 double g_ema2[];
 
 #define PREFIX         "DIVVIEW_"
-#define TITLE_CLASS_A  "Class A"
-#define TITLE_CLASS_B  "Class B"
-#define TITLE_CLASS_C  "Class C"
-#define TITLE_CLASS_H  "Hidden divergence"
+#define TITLE_CLASS_A  "RD"   // Regular divergence (class C maps here too)
+#define TITLE_CLASS_B  "ED"   // Exaggerated divergence
+#define TITLE_CLASS_C  "RD"   // oscillator-flat variant => regular
+#define TITLE_CLASS_H  "HD"   // Hidden divergence
 
 //+------------------------------------------------------------------+
-//| Apply recommended standard periods for the selected base type     |
-//| WILLIAM_BLAU, DERIVATIVE and CUSTOM keep the user's own values    |
+//| Set working periods                                               |
+//+------------------------------------------------------------------+
+void SetPeriods(int p1, int p2, int p3)
+{
+   w_period1 = p1;
+   w_period2 = p2;
+   w_period3 = p3;
+}
+
+//+------------------------------------------------------------------+
+//| Apply preset periods for the selected base type and mode          |
+//| PRESET_AUTO = standard (medium-term) presets                      |
+//| Short = faster/more sensitive, Long = slower/smoother             |
+//| DERIVATIVE and CUSTOM keep the user's own values                  |
+//| WILLIAM_BLAU medium uses Blau's published defaults r=20,s=5,u=3   |
 //+------------------------------------------------------------------+
 void ApplyPreset()
 {
+   int mode = (i_presetMode == PRESET_AUTO) ? PRESET_MEDIUM : (int)i_presetMode;
+
    switch(i_indicatorType)
    {
-      case RSI:         w_period1 = 14; w_period2 = 1;  w_period3 = 1; break;
-      case MACD:        w_period1 = 12; w_period2 = 26; w_period3 = 9; break;
-      case MOMENTUM:    w_period1 = 10; w_period2 = 1;  w_period3 = 1; break;
-      case RVI:         w_period1 = 14; w_period2 = 1;  w_period3 = 1; break;
-      case STOCHASTIC:  w_period1 = 5;  w_period2 = 3;  w_period3 = 3; break;
-      case CCI:         w_period1 = 20; w_period2 = 1;  w_period3 = 1; break;
-      case StdDev:      w_period1 = 20; w_period2 = 1;  w_period3 = 1; break;
+      case RSI:
+         if(mode == PRESET_SHORT)      SetPeriods(7, 1, 1);
+         else if(mode == PRESET_LONG)  SetPeriods(28, 1, 1);
+         else                          SetPeriods(14, 1, 1);
+         break;
+      case MACD:
+         if(mode == PRESET_SHORT)      SetPeriods(6, 13, 5);
+         else if(mode == PRESET_LONG)  SetPeriods(24, 52, 18);
+         else                          SetPeriods(12, 26, 9);
+         break;
+      case MOMENTUM:
+         if(mode == PRESET_SHORT)      SetPeriods(5, 1, 1);
+         else if(mode == PRESET_LONG)  SetPeriods(20, 1, 1);
+         else                          SetPeriods(10, 1, 1);
+         break;
+      case RVI:
+         if(mode == PRESET_SHORT)      SetPeriods(7, 1, 1);
+         else if(mode == PRESET_LONG)  SetPeriods(28, 1, 1);
+         else                          SetPeriods(14, 1, 1);
+         break;
+      case STOCHASTIC:
+         if(mode == PRESET_SHORT)      SetPeriods(3, 3, 3);
+         else if(mode == PRESET_LONG)  SetPeriods(10, 3, 3);
+         else                          SetPeriods(5, 3, 3);
+         break;
+      case CCI:
+         if(mode == PRESET_SHORT)      SetPeriods(10, 1, 1);
+         else if(mode == PRESET_LONG)  SetPeriods(40, 1, 1);
+         else                          SetPeriods(20, 1, 1);
+         break;
+      case StdDev:
+         if(mode == PRESET_SHORT)      SetPeriods(10, 1, 1);
+         else if(mode == PRESET_LONG)  SetPeriods(40, 1, 1);
+         else                          SetPeriods(20, 1, 1);
+         break;
+      case WILLIAM_BLAU:
+         if(mode == PRESET_SHORT)      SetPeriods(10, 2, 1);
+         else if(mode == PRESET_LONG)  SetPeriods(40, 10, 6);
+         else                          SetPeriods(20, 5, 3);
+         break;
       default: break;
    }
 }
@@ -183,7 +236,7 @@ int OnInit()
    w_period1 = i_barsPeriod1;
    w_period2 = i_barsPeriod2;
    w_period3 = i_barsPeriod3;
-   if(i_autoPreset == YES) ApplyPreset();
+   if(i_presetMode != PRESET_OFF) ApplyPreset();
 
    if(!IsTuningParametersCorrect()) return INIT_FAILED;
    if(!BuffersBind())               return INIT_FAILED;
@@ -679,26 +732,33 @@ string GetDivergenceType(double indRightValue, double indLeftValue,
                          double priceRightValue, double priceLeftValue,
                          ENUM_EXTREMUM_TYPE extType)
 {
+   //--- 'roughly equal' tolerances (used for ED and oscillator-flat RD)
+   double priceTol = 0.0;
+   double refPrice = MathMin(MathAbs(priceRightValue), MathAbs(priceLeftValue));
+   if(refPrice > 0.0) priceTol = refPrice * i_priceEqualPct / 100.0;
+   bool priceEqual = MathAbs(priceRightValue - priceLeftValue) <= priceTol;
+   bool indEqual   = MathAbs(indRightValue - indLeftValue) <= i_indEqualEps;
+
    if(extType == EXTREMUM_TYPE_MIN)
    {
       if(indRightValue > indLeftValue && priceRightValue < priceLeftValue)
-         return TITLE_CLASS_A;
-      if(indRightValue > indLeftValue && MathAbs(priceRightValue - priceLeftValue) < _Point / 10)
-         return TITLE_CLASS_B;
-      if(MathAbs(indRightValue - indLeftValue) < _Point / 100 && priceRightValue < priceLeftValue)
-         return TITLE_CLASS_C;
+         return TITLE_CLASS_A;   // RD bullish: price lower low, indicator higher low
+      if(indRightValue > indLeftValue && priceEqual)
+         return TITLE_CLASS_B;   // ED bullish: price ~equal low, indicator higher low
+      if(indEqual && priceRightValue < priceLeftValue)
+         return TITLE_CLASS_C;   // RD bullish: price lower low, indicator flat
 
-      return TITLE_CLASS_H;
+      return TITLE_CLASS_H;       // HD
    }
 
    if(indRightValue < indLeftValue && priceRightValue > priceLeftValue)
-      return TITLE_CLASS_A;
-   if(indRightValue < indLeftValue && MathAbs(priceRightValue - priceLeftValue) < _Point / 10)
-      return TITLE_CLASS_B;
-   if(MathAbs(indRightValue - indLeftValue) < _Point / 100 && priceRightValue > priceLeftValue)
-      return TITLE_CLASS_C;
+      return TITLE_CLASS_A;   // RD bearish: price higher high, indicator lower high
+   if(indRightValue < indLeftValue && priceEqual)
+      return TITLE_CLASS_B;   // ED bearish: price ~equal high, indicator lower high
+   if(indEqual && priceRightValue > priceLeftValue)
+      return TITLE_CLASS_C;   // RD bearish: price higher high, indicator flat
 
-   return TITLE_CLASS_H;
+   return TITLE_CLASS_H;       // HD
 }
 
 //+------------------------------------------------------------------+
@@ -710,18 +770,15 @@ bool IsShowDivergence(double indRightValue, double indLeftValue,
 {
    divClass = GetDivergenceType(indRightValue, indLeftValue, priceRightValue, priceLeftValue, extType);
 
-   if((i_showClassA == NO && divClass == TITLE_CLASS_A) ||
-      (i_showClassB == NO && divClass == TITLE_CLASS_B) ||
-      (i_showClassC == NO && divClass == TITLE_CLASS_C) ||
-      (i_showHidden == NO && divClass == TITLE_CLASS_H))
+   if((i_showRD == NO && divClass == TITLE_CLASS_A) ||   // RD (class A or C)
+      (i_showED == NO && divClass == TITLE_CLASS_B) ||   // ED
+      (i_showHD == NO && divClass == TITLE_CLASS_H))     // HD
       return false;
 
    if(divClass == TITLE_CLASS_A)
       clr = (extType == EXTREMUM_TYPE_MIN) ? i_bullsDivAColor : i_bearsDivAColor;
    if(divClass == TITLE_CLASS_B)
       clr = (extType == EXTREMUM_TYPE_MIN) ? i_bullsDivBColor : i_bearsDivBColor;
-   if(divClass == TITLE_CLASS_C)
-      clr = (extType == EXTREMUM_TYPE_MIN) ? i_bullsDivCColor : i_bearsDivCColor;
    if(divClass == TITLE_CLASS_H)
       clr = (extType == EXTREMUM_TYPE_MIN) ? i_bullsDivHColor : i_bearsDivHColor;
 
