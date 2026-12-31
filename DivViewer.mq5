@@ -351,7 +351,11 @@ bool CreateHandles()
       i_indicatorType != WILLIAM_BLAU &&
       i_indicatorType != CUSTOM &&
       g_hMain == INVALID_HANDLE)
+   {
+      Print("DivViewer: cannot create base indicator handle, type=", EnumToString(i_indicatorType),
+            " error=", GetLastError(), " period1=", i_barsPeriod1, " tf=", tf);
       return false;
+   }
 
    return true;
 }
@@ -1015,30 +1019,33 @@ bool CalculateValues(int limit, int total)
    int handle = (i_indicatorType == CUSTOM) ? g_hCustom : g_hMain;
    int bufnum = (i_indicatorType == CUSTOM) ? i_customBuffer : 0;
 
-   int cnt  = limit + 1;
-   int calc = BarsCalculated(handle);
-   if(calc < cnt) cnt = calc;
-
-   if(cnt <= 0)
+   if(handle == INVALID_HANDLE)
    {
-      static bool reported = false;
-      if(!reported)
+      static bool reported0 = false;
+      if(!reported0)
       {
-         Print("DivViewer: base indicator not calculated yet, calc=", calc,
-               " type=", EnumToString(i_indicatorType));
-         reported = true;
+         Print("DivViewer: invalid handle, type=", EnumToString(i_indicatorType),
+               " error=", GetLastError());
+         reported0 = true;
       }
       return false;
    }
 
+   int cnt = limit + 1;
+
+   //--- CopyBuffer itself is the readiness check: it returns the number of
+   // bars actually copied (<=0 while the handle is still calculating).
    int copied = CopyBuffer(handle, bufnum, 0, cnt, g_baseBuf);
+
    if(copied <= 0)
    {
-      static bool reported2 = false;
-      if(!reported2)
+      static bool reported = false;
+      if(!reported)
       {
-         Print("DivViewer: CopyBuffer of base indicator failed, copied=", copied, " cnt=", cnt);
-         reported2 = true;
+         Print("DivViewer: CopyBuffer not ready, type=", EnumToString(i_indicatorType),
+               " handle=", handle, " copied=", copied, " cnt=", cnt,
+               " error=", GetLastError(), " bars=", Bars(_Symbol, _Period));
+         reported = true;
       }
       return false;
    }
@@ -1051,6 +1058,12 @@ bool CalculateValues(int limit, int total)
       if(v == EMPTY_VALUE || !MathIsValidNumber(v))
          v = EMPTY_VALUE;
       g_indValues[i] = v;
+   }
+
+   if(copied < cnt)
+   {
+      // partial data: show what we have, retry full recalculation next timer tick
+      return false;
    }
 
    return true;
@@ -1160,6 +1173,15 @@ void OnTimer()
    int rates = Bars(_Symbol, _Period);
    if(rates <= 0)
       return;
+
+   {
+      static bool reported = false;
+      if(!reported)
+      {
+         Print("DivViewer: OnTimer fired, rates=", rates);
+         reported = true;
+      }
+   }
 
    CalculateAndDraw(rates, g_lastRates);
 }
