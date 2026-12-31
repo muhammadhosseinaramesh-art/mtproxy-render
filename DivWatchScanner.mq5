@@ -17,6 +17,7 @@
 #property copyright "DivWatch Scanner"
 #property version   "1.00"
 #property indicator_plots 0
+#property indicator_chart_window
 
 //--- base indicator choice
 enum ENUM_SCAN_BASE { BASE_RSI, BASE_MACD, BASE_MOMENTUM, BASE_DERIVATIVE, BASE_BLAU };
