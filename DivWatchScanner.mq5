@@ -1,33 +1,55 @@
 //+------------------------------------------------------------------+
 //| DivWatchScanner.mq5                                               |
-//| Watchlist scanner: symbols with RECENT bullish divergence         |
+//| Watchlist scanner: symbols with RECENT divergence                 |
 //|                                                                    |
 //| Scans every symbol in Market Watch using the DivViewer divergence |
-//| detection logic and lists symbols where a BULLISH divergence       |
-//| (any type: RD / ED / HD) has its SECOND (right/most recent)        |
-//| reference pivot formed within the last `in_recentBars` bars.       |
-//| The FIRST (left) pivot may be much older - full history is loaded. |
+//| detection logic and lists symbols where a divergence has its       |
+//| SECOND (right/newer) reference pivot formed within the last        |
+//| `in_recentBars` bars. The FIRST (left/older) pivot may be much     |
+//| older - full history is loaded per symbol.                         |
 //|                                                                    |
-//| Base indicators are computed manually (no handles):                |
+//| Configurable:                                                      |
+//|   - scan timeframe (M1 ... MN1, or chart timeframe)                |
+//|   - direction: bullish / bearish / both                            |
+//|   - divergence types: RD (regular) / ED (exaggerated) / HD (hidden)|
+//|   - minimum and maximum distance between the two pivots            |
+//|                                                                    |
+//| Base indicators computed manually (no handles):                    |
 //|   RSI, MACD(line), Momentum, Derivative, William Blau              |
 //|                                                                    |
 //| Results: corner label on chart + Journal + optional Alert.         |
-//| Attach on the timeframe you want to scan.                          |
 //+------------------------------------------------------------------+
 #property copyright "DivWatch Scanner"
-#property version   "1.00"
+#property version   "1.01"
 #property indicator_plots 0
 #property indicator_chart_window
 
 //--- base indicator choice
 enum ENUM_SCAN_BASE { BASE_RSI, BASE_MACD, BASE_MOMENTUM, BASE_DERIVATIVE, BASE_BLAU };
+
+//--- direction and extremum types
+enum ENUM_SCAN_DIR { SCAN_BULLISH, SCAN_BEARISH, SCAN_BOTH };
+enum ENUM_SCAN_EXT { SCAN_NONE, SCAN_MIN, SCAN_MAX };
+
 input ENUM_SCAN_BASE in_baseType   = BASE_RSI;
-input int            in_period1    = 14;   // first period (RSI/MACD fast/Blau slow...)
+input int            in_period1    = 14;   // first period
 input int            in_period2    = 26;   // MACD slow period (for Blau: second EMA period)
 input int            in_period3    = 1;    // Blau third EMA period
-input int            in_depth      = 20;   // divergenceDepth (search of 2nd reference point)
+
+//--- divergence search
+input int            in_depth      = 20;   // MAXIMUM distance between the two pivots (bars)
+input int            in_minSeparation = 0; // MINIMUM distance between pivots (0 = no minimum)
 input int            in_interval   = 10;   // findExtInterval (price<->indicator extremum match)
 input bool           in_useHighLow = false; // false=Close prices, true=High/Low
+
+//--- scan scope
+input ENUM_TIMEFRAMES in_timeframe = PERIOD_CURRENT; // scan timeframe (0 = chart timeframe)
+input ENUM_SCAN_DIR  in_direction  = SCAN_BULLISH;   // bullish / bearish / both
+input bool           in_showRD     = true;  // show Regular divergence
+input bool           in_showED     = true;  // show Exaggerated divergence
+input bool           in_showHD     = true;  // show Hidden divergence
+input double         in_priceEqualPct = 0.5; // % tolerance for 'roughly equal' price extremes (ED)
+input double         in_indEqualEps   = 0.5; // tolerance for 'roughly equal' indicator extremes
 
 //--- scan settings
 input int            in_recentBars  = 10;   // right pivot must form within last N bars
@@ -35,22 +57,53 @@ input int            in_maxBars     = 5000; // max history bars loaded per symbo
 input int            in_scanMinutes = 60;   // rescan interval (0 = only on init)
 input bool           in_alertNew    = true; // alert when the found list changes
 
-//--- extremum types
-enum ENUM_SCAN_EXT { SCAN_NONE, SCAN_MIN, SCAN_MAX };
+//--- divergence classes
+#define CLS_RD 0   // Regular divergence
+#define CLS_ED 1   // Exaggerated divergence
+#define CLS_HD 2   // Hidden divergence
 
 //--- linear history arrays (index 0 = oldest bar)
 double g_high[], g_low[], g_close[], g_ind[];
 int g_N = 0;
 int g_foundCount = 0;
 
-//--- dedup helpers (per right bar; type is always SCAN_MIN here)
-int g_ddLeft[], g_ddCount = 0;
+//--- dedup helpers (per right bar)
+int g_ddLeft[], g_ddType[], g_ddCount = 0;
 
 //--- results
 string g_found[];
 string g_lastList = "";
 
 #define LABEL_NAME "DivWatchScannerLabel"
+
+//+------------------------------------------------------------------+
+//| Resolve scan timeframe (0 = chart timeframe)                      |
+//+------------------------------------------------------------------+
+ENUM_TIMEFRAMES ScanTF()
+{
+   if(in_timeframe == 0) return (ENUM_TIMEFRAMES)_Period;
+   return in_timeframe;
+}
+
+//+------------------------------------------------------------------+
+//| Is this extremum direction enabled by the direction input?        |
+//+------------------------------------------------------------------+
+bool DirEnabled(int t)
+{
+   if(in_direction == SCAN_BOTH) return true;
+   if(in_direction == SCAN_BULLISH) return (t == SCAN_MIN);
+   return (t == SCAN_MAX);
+}
+
+//+------------------------------------------------------------------+
+//| Is this divergence class enabled by the type inputs?              |
+//+------------------------------------------------------------------+
+bool TypeEnabled(int cls)
+{
+   if(cls == CLS_RD) return in_showRD;
+   if(cls == CLS_ED) return in_showED;
+   return in_showHD;
+}
 
 //+------------------------------------------------------------------+
 //| RSI value from Wilder averages                                    |
@@ -260,15 +313,16 @@ bool PriceLineBreak(int r, int l, int t)
 //+------------------------------------------------------------------+
 //| Check divergence existence between right and left reference pairs |
 //+------------------------------------------------------------------+
-bool IsDivergence(int rInd, int rPrice, int lInd, int lPrice, int t)
+bool IsDivergence(int rInd, int rPrice, int lInd, int lPrice, int t,
+                  double &indR, double &indL, double &prR, double &prL)
 {
    // same reference bars reuse is not a real divergence
    if(lInd == rInd || lPrice == rPrice) return false;
 
-   double indR = g_ind[rInd];
-   double indL = g_ind[lInd];
-   double prR  = MarketPrice(rPrice, t);
-   double prL  = MarketPrice(lPrice, t);
+   indR = g_ind[rInd];
+   indL = g_ind[lInd];
+   prR  = MarketPrice(rPrice, t);
+   prL  = MarketPrice(lPrice, t);
 
    // same-direction movement => no divergence
    if((indR > indL && prR > prL) || (indR < indL && prR < prL))
@@ -282,51 +336,86 @@ bool IsDivergence(int rInd, int rPrice, int lInd, int lPrice, int t)
 }
 
 //+------------------------------------------------------------------+
-//| Search left (older) reference pair within divergence depth        |
-//| Only bullish (SCAN_MIN) divergences are counted                   |
+//| Classify divergence: RD (regular) / ED (exaggerated) / HD (hidden)|
+//| Mirrors the DivViewer classification logic                        |
 //+------------------------------------------------------------------+
-void SearchLeftBull(int rInd, int rPrice, int depth, int interval)
+int ClassifyDivergence(double indR, double indL, double prR, double prL, int t)
 {
-   int start = (int)MathMax(rInd, rPrice) - 1;
-   int last  = start - depth + 1;
+   double priceTol = 0.0;
+   double refPrice = MathMin(MathAbs(prR), MathAbs(prL));
+   if(refPrice > 0.0) priceTol = refPrice * in_priceEqualPct / 100.0;
+   bool priceEqual = MathAbs(prR - prL) <= priceTol;
+   bool indEqual   = MathAbs(indR - indL) <= in_indEqualEps;
+
+   if(t == SCAN_MIN)
+   {
+      if(indR > indL && prR < prL) return CLS_RD;   // price lower low, indicator higher low
+      if(indR > indL && priceEqual) return CLS_ED;  // price ~equal low, indicator higher low
+      if(indEqual && prR < prL) return CLS_RD;      // price lower low, indicator flat
+      return CLS_HD;
+   }
+
+   if(indR < indL && prR > prL) return CLS_RD;      // price higher high, indicator lower high
+   if(indR < indL && priceEqual) return CLS_ED;     // price ~equal high, indicator lower high
+   if(indEqual && prR > prL) return CLS_RD;         // price higher high, indicator flat
+   return CLS_HD;
+}
+
+//+------------------------------------------------------------------+
+//| Search left (older) reference pair within depth and minSeparation |
+//| Left pivot must be OLDER than the right pivot:                    |
+//|   rightBar - depth  <=  leftBar  <=  rightBar - minSeparation     |
+//+------------------------------------------------------------------+
+void SearchLeft(int rInd, int rPrice, int t, int depth, int interval)
+{
+   int rightBar = (int)MathMax(rInd, rPrice);
+   int minSep = in_minSeparation;
+   if(minSep < 1) minSep = 1;
+   int start = rightBar - minSep;   // newest allowed left pivot
+   int last  = rightBar - depth;    // oldest allowed left pivot
    if(last < 2) last = 2;
 
    for(int l = start; l >= last; l--)
    {
       int lInd = -1, lPrice = -1;
       int tl = ExtremumAt(g_ind, l);
-      if(tl == SCAN_MIN)
+      if(tl == t)
       {
          lInd = l;
-         lPrice = FindPriceExtNear(l, SCAN_MIN, interval);
+         lPrice = FindPriceExtNear(l, t, interval);
          if(lPrice < 0) continue;
       }
       else
       {
          int tp = PriceExtremumAt(l);
-         if(tp != SCAN_MIN) continue;
+         if(tp != t) continue;
          lPrice = l;
-         lInd = FindIndExtNear(l, SCAN_MIN, interval);
+         lInd = FindIndExtNear(l, t, interval);
          if(lInd < 0) continue;
       }
 
-      // dedup: same left bar already evaluated for this right bar
+      // dedup: same left bar + type already evaluated for this right bar
       bool dup = false;
       for(int d = 0; d < g_ddCount; d++)
-         if(g_ddLeft[d] == l) { dup = true; break; }
+         if(g_ddLeft[d] == l && g_ddType[d] == t) { dup = true; break; }
       if(dup) continue;
       g_ddLeft[g_ddCount] = l;
+      g_ddType[g_ddCount] = t;
       g_ddCount++;
 
-      if(!IsDivergence(rInd, rPrice, lInd, lPrice, SCAN_MIN))
+      double indR, indL, prR, prL;
+      if(!IsDivergence(rInd, rPrice, lInd, lPrice, t, indR, indL, prR, prL))
          continue;
+
+      int cls = ClassifyDivergence(indR, indL, prR, prL, t);
+      if(!TypeEnabled(cls)) continue;
 
       g_foundCount++;
    }
 }
 
 //+------------------------------------------------------------------+
-//| Scan one symbol: bullish divergence with right pivot recent       |
+//| Scan one symbol: divergence with right pivot recent               |
 //+------------------------------------------------------------------+
 bool ScanSymbol(string symbol)
 {
@@ -334,13 +423,14 @@ bool ScanSymbol(string symbol)
 
    if(!SymbolSelect(symbol, true)) return false;
 
-   int available = Bars(symbol, _Period);
+   ENUM_TIMEFRAMES tf = ScanTF();
+   int available = Bars(symbol, tf);
    int count = available;
    if(count > in_maxBars) count = in_maxBars;
    if(count < 100) return false;
 
    MqlRates rates[];
-   if(CopyRates(symbol, _Period, 0, count, rates) != count) return false;
+   if(CopyRates(symbol, tf, 0, count, rates) != count) return false;
 
    int N = ArraySize(rates);
    if(N < 100) return false;
@@ -357,6 +447,7 @@ bool ScanSymbol(string symbol)
 
    BuildBaseIndicator();
    ArrayResize(g_ddLeft, in_depth * 2 + 10);
+   ArrayResize(g_ddType, in_depth * 2 + 10);
 
    // only the last in_recentBars bars can hold the SECOND (right) pivot;
    // r <= N-2 so the pivot is confirmed by a newer bar
@@ -367,22 +458,22 @@ bool ScanSymbol(string symbol)
    {
       g_ddCount = 0;
 
-      // attempt 1: indicator-led right extremum (bullish = MIN)
+      // attempt 1: indicator-led right extremum
       int t = ExtremumAt(g_ind, r);
-      if(t == SCAN_MIN)
+      if(t != SCAN_NONE && DirEnabled(t))
       {
-         int rPrice = FindPriceExtNear(r, SCAN_MIN, in_interval);
+         int rPrice = FindPriceExtNear(r, t, in_interval);
          if(rPrice >= 0)
-            SearchLeftBull(r, rPrice, in_depth, in_interval);
+            SearchLeft(r, rPrice, t, in_depth, in_interval);
       }
 
-      // attempt 2: price-led right extremum (bullish = MIN)
+      // attempt 2: price-led right extremum
       int tp = PriceExtremumAt(r);
-      if(tp == SCAN_MIN)
+      if(tp != SCAN_NONE && DirEnabled(tp))
       {
-         int rInd = FindIndExtNear(r, SCAN_MIN, in_interval);
+         int rInd = FindIndExtNear(r, tp, in_interval);
          if(rInd >= 0)
-            SearchLeftBull(rInd, r, in_depth, in_interval);
+            SearchLeft(rInd, r, tp, in_depth, in_interval);
       }
    }
 
@@ -405,6 +496,16 @@ string JoinFound()
 }
 
 //+------------------------------------------------------------------+
+//| Direction name for display                                        |
+//+------------------------------------------------------------------+
+string DirectionName()
+{
+   if(in_direction == SCAN_BULLISH) return "Bullish";
+   if(in_direction == SCAN_BEARISH) return "Bearish";
+   return "Bullish+Bearish";
+}
+
+//+------------------------------------------------------------------+
 //| Create the result label                                           |
 //+------------------------------------------------------------------+
 void CreateLabel()
@@ -424,7 +525,8 @@ void CreateLabel()
 //+------------------------------------------------------------------+
 void UpdateLabel()
 {
-   string txt = "Bullish divergence (2nd pivot in last " +
+   string txt = DirectionName() + " divergence (" +
+                EnumToString(ScanTF()) + ", 2nd pivot in last " +
                 IntegerToString(in_recentBars) + " bars):\n";
    int n = ArraySize(g_found);
    if(n == 0)
@@ -467,13 +569,14 @@ void ScanAll()
    UpdateLabel();
 
    string list = JoinFound();
-   Print("DivWatchScanner: symbols with bullish divergence (2nd pivot in last ",
-         in_recentBars, " bars): ", (ArraySize(g_found) > 0 ? list : "NONE"));
+   Print("DivWatchScanner: ", DirectionName(), " divergence on ", EnumToString(ScanTF()),
+         " | 2nd pivot in last ", in_recentBars, " bars | symbols: ",
+         (ArraySize(g_found) > 0 ? list : "NONE"));
 
    if(in_alertNew && list != g_lastList)
    {
       if(list != "")
-         Alert("DivWatchScanner: bullish divergence -> ", list);
+         Alert("DivWatchScanner: ", DirectionName(), " divergence -> ", list);
       g_lastList = list;
    }
 }
